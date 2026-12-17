@@ -2,6 +2,8 @@
 
 > **Current Version:** `0.4` — hardened through full concurrency, performance, and API reviews; see [CHANGELOG.md](CHANGELOG.md) for what's new and upgrade notes.
 >
+> **Deep-Dive Guide:** For an in-depth architectural walkthrough of the Actor Model, OTP supervision semantics, and design trade-offs, read the [Actor Model & OTP Guide](docs/actor_model_guide.md).
+>
 > **Note:** This crate is based on code developed in a large production system since 2024 and is now being extracted step by step into a standalone crate.
 
 **Stop writing brittle reconnect loops, guarding unbounded mailboxes against OOM, or wrapping actors in proc-macro boilerplate.**
@@ -267,6 +269,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ---
 
 ## Architecture
+
+> For a comprehensive deep dive into the Actor Model, OTP supervision semantics, and design rationale, see the [Actor Model & OTP Guide](docs/actor_model_guide.md).
 
 Both `StatefulActor`s and `ResourceActor`s live side-by-side inside the same recursive `Supervisor` tree:
 
