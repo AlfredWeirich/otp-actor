@@ -7,10 +7,10 @@ cd "$SCRIPT_DIR"
 echo "==> [1/3] Running tests with default features (no remote)..."
 cargo test "$@"
 
-echo "==> [2/3] Running all tests with --all-features (including remote & doctests)..."
-cargo test --all-features "$@"
+echo "==> [2/3] Running all targets with --all-features (lib, bins, tests, examples, benches)..."
+cargo test --all-features --all-targets "$@"
 
-echo "==> [3/3] Checking all examples with --all-features..."
-cargo check --all-features --examples
+echo "==> [3/3] Running doc-tests with --all-features..."
+cargo test --all-features --doc "$@"
 
 echo "==> All tests and checks passed!"
