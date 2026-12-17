@@ -1241,10 +1241,10 @@ pub enum AnyActorClient<A: StatefulActor> {
 ```
 
 Both `RemoteActorClient<A>` and `AnyActorClient<A>` expose matching asynchronous messaging methods:
-* `.call(msg)` $\rightarrow$ Sends a request message and awaits `Result<A::Response, RemoteActorError<A::Error>>`.
-* `.call_timeout(msg, duration)` $\rightarrow$ Bounds the request with both a client-side `tokio::time::timeout` / gRPC deadline and wire `timeout_ms` propagation to the host actor.
-* `.cast(msg)` $\rightarrow$ Dispatches a fire-and-forget notification without awaiting handler completion.
-* `.cast_timeout(msg, duration)` $\rightarrow$ Bounds cast enqueueing with both a client-side deadline and wire `timeout_ms` propagation.
+* `.call(msg)` → Sends a request message and awaits `Result<A::Response, RemoteActorError<A::Error>>`.
+* `.call_timeout(msg, duration)` → Bounds the request with both a client-side `tokio::time::timeout` / gRPC deadline and wire `timeout_ms` propagation to the host actor.
+* `.cast(msg)` → Dispatches a fire-and-forget notification without awaiting handler completion.
+* `.cast_timeout(msg, duration)` → Bounds cast enqueueing with both a client-side deadline and wire `timeout_ms` propagation.
 
 A caller can accept an `AnyActorClient<MyActor>` and invoke `.call(...)`, `.call_timeout(...)`, `.cast(...)`, or `.cast_timeout(...)` completely oblivious to whether the request traverses a fast in-memory Tokio channel or an HTTP/2 TCP connection across availability zones. Controlled actor shutdown over gRPC is intentionally modeled explicitly via domain messages whose `StatefulActor::handle` invokes `ctx.stop()` (rather than an unauthenticated generic stop RPC).
 
