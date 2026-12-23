@@ -68,6 +68,8 @@
 | **Backpressure & timeouts** | Bounded mailbox + `try_cast()` (`ActorError::MailboxFull`), `cast_timeout()`, bounded waiter queue (`ResourceError::Overloaded`), plus `worker_timeout`, `handler_timeout`, `get_timeout`, `call_timeout`, `call_retry_timeout` |
 | **Fault & panic isolation** | Controlled error exits (`TaskResult::Err`, `max_consecutive_failures`, `ctx.fail()`) and panics are caught, escalated, and recovered by the supervisor |
 | **Remote actors (gRPC)** | HTTP/2 actor distribution (`--features remote`), universal Protobuf wire envelope ([`proto/actor_node.proto`](proto/actor_node.proto) with `ActorNode` `Call`/`Cast` and separate non-breaking `ActorNodeAdmin` `Health`/`Status`), location transparency (`RemoteActorClient`, `AnyActorClient`, `RemoteNodeMonitor`, `AnyNodeMonitor`), 4 MiB allocation-bomb defense, coordinated 2-phase shutdown |
+| **Registry & monitors** | Local, restart-transparent name registry (`Registry::register` / `whereis`, type-safe, auto-cleanup on terminal stop) and Erlang-style monitors (`client.monitor()` → `ActorMonitor`, `ctx.monitor(&target, \|down\| Msg)` → `DownEvent` / `DownReason`) that observe any actor across supervisors without influencing supervision |
+| **Testing utilities** | `otp_actor::testing` (`--features testing`): `TestSupervisor`, reactive status waiters (`wait_running`, `wait_restarted`, `wait_stopped`, `wait_failed`), `DownRecorder` for exact restart-count assertions, and virtual-time helpers (`settle`, `advance`) |
 | **Observability & chaos testing** | Structured `tracing` spans (`#[tracing::instrument]`) across the actor hierarchy, plus feature-gated `simulate_crash()` / `trigger_child_crash()` (`chaos_test`, auto-enabled in `[dev-dependencies]`) |
 
 ---
@@ -107,6 +109,8 @@
   - [Fault escalation & panic isolation](#fault-escalation--panic-isolation)
   - [What happens when a supervisor crashes?](#what-happens-when-a-supervisor-crashes)
   - [Runtime introspection, telemetry & Prometheus exposition](#runtime-introspection-telemetry--prometheus-exposition)
+- [Registry & Monitors](#registry--monitors)
+- [Testing Utilities](#testing-utilities)
 - [Remote Actors over gRPC](#remote-actors-over-grpc)
   - [Supported actor types over gRPC](#supported-actor-types-over-grpc)
   - [Architectural overview](#architectural-overview)
@@ -148,6 +152,8 @@ otp-actor = "0.4"
 # Optional features:
 # otp-actor = { version = "0.4", features = ["remote"] }
 # otp-actor = { version = "0.4", features = ["chaos_test"] }
+# In [dev-dependencies] of your own crate, for supervision-tree tests:
+# otp-actor = { version = "0.4", features = ["testing", "chaos_test"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -1129,6 +1135,95 @@ let prom_text = format_prometheus_metrics(&status);
 
 ---
 
+## Registry & Monitors
+
+### Local registry (`Registry`)
+
+A [`Registry`](src/actor/registry.rs) maps unique names to actor clients (`ActorClient<A>`, `ResourceClient<T, E>`), like Erlang `register/2` + `whereis/1`. It is a cheap, cloneable handle (no hidden global state); create one per application or test and share it.
+
+```rust
+let registry = Registry::new();
+registry.register("billing", &billing_client)?;          // Err(RegistryError::NameTaken) on duplicates
+
+// Anywhere else — no handle threading required:
+let billing: ActorClient<Billing> = registry.whereis("billing")?;
+billing.call(Charge(42)).await?;
+```
+
+- **Restart-transparent:** clients self-heal, so a registered name stays valid across crashes and restarts.
+- **Auto-cleanup:** the entry is removed automatically when the actor stops cleanly or fails permanently (via an internal monitor); a re-registered name is never removed by a stale watcher.
+- **Type-safe:** `whereis::<C>()` returns `RegistryError::{NotFound, TypeMismatch}` instead of panicking. Also: `unregister`, `contains`, `names`, `len`, `is_empty`.
+- `register` spawns a tiny watcher task and must be called within a Tokio runtime.
+
+Runnable walkthrough: [`examples/registry.rs`](examples/registry.rs) (`cargo run --example registry`).
+
+### Monitors (`DOWN` notifications)
+
+A monitor passively observes **any** supervised actor — regardless of which supervisor owns it — and reports each instance that goes down as a [`DownEvent`](src/actor/monitor.rs) with a [`DownReason`](src/actor/monitor.rs):
+
+| `DownReason` | Meaning | Terminal? |
+| --- | --- | --- |
+| `Restarting` | Instance crashed/panicked or was part of a restart wave; the supervisor is restarting it (monitor keeps watching the replacement). | no |
+| `Stopped` | Clean stop, no restart. | yes |
+| `Failed(SupervisorError)` | Restart budget exhausted, or the supervisor is gone. | yes |
+
+```rust
+// Pull style (tasks, tests):
+let mut monitor = worker.monitor();          // ActorClient or ResourceClient
+while let Some(down) = monitor.next_down().await {
+    println!("{} instance {:?}: {:?}", down.name, down.instance_id, down.reason);
+}
+
+// Push style (inside a StatefulActor): DOWN events arrive as normal messages.
+async fn handle(&mut self, msg: Msg, ctx: &mut ActorContext<Self>) -> Result<(), E> {
+    match msg {
+        Msg::Watch(target) => { ctx.monitor(&target, Msg::Down); }
+        Msg::Down(event) => { /* react: alert, fail over, re-subscribe … */ }
+    }
+    Ok(())
+}
+```
+
+Monitors read the same per-child `watch<SlotState>` channel supervisors already publish, so they add **zero** data-plane overhead and — unlike Erlang *links* — the monitored actor's death never takes the observer down. Monitoring an already-dead actor yields its terminal event immediately. Because `watch` coalesces, extremely fast restart cycles may be merged, but a changed `instance_id` is still reported. The forwarding task of `ctx.monitor` is bound to the actor instance and cancelled automatically when it stops.
+
+Runnable walkthrough: [`examples/monitor.rs`](examples/monitor.rs) (`cargo run --example monitor`).
+
+---
+
+## Testing Utilities
+
+Enable with `features = ["testing"]` (in your `[dev-dependencies]`; also enables `tokio/test-util`). Combine with `chaos_test` for crash injection and `#[tokio::test(start_paused = true)]` for deterministic virtual time.
+
+```rust
+use otp_actor::testing::{DownRecorder, TestSupervisor, wait_restarted, wait_running};
+
+#[tokio::test(start_paused = true)]
+async fn recovers_from_crash() -> Result<(), Box<dyn std::error::Error>> {
+    let sup = TestSupervisor::new();                 // derefs to SupervisorHandle
+    let service = sup.service("svc").await?;
+    let client = StatefulActorBuilder::from_default::<MyActor>("my-actor")
+        .restart_type(RestartType::Permanent)
+        .spawn(&service).await?;
+
+    let recorder = DownRecorder::new(&client);
+    let id = wait_running(&service, "my-actor", T).await?;
+    client.simulate_crash().await?;                   // chaos_test
+    wait_restarted(&service, "my-actor", id, T).await?;
+    assert_eq!(recorder.wait_for_count(1, T).await?, 1);
+    sup.shutdown().await?;
+    Ok(())
+}
+```
+
+| Helper | Purpose |
+| --- | --- |
+| `TestSupervisor` | Root supervisor with `service(name)` / `shutdown()`; derefs to `SupervisorHandle`. |
+| `wait_for_status`, `wait_running`, `wait_restarted`, `wait_stopped`, `wait_failed` | Reactive waiters on the supervisor's slot channel (no sleep polling); fail with `TestingError::Timeout` instead of hanging. |
+| `DownRecorder` | Records every `DownEvent`; `events()`, `count()`, `restarts()`, `wait_for_count(n, timeout)`. |
+| `settle()`, `advance(d)` | Yield to spawned tasks / advance the paused Tokio clock. |
+
+---
+
 ## Remote Actors over gRPC
 
 When built with `--features remote`, the crate enables distributed actor communication across machines, processes, and containers over HTTP/2 gRPC:
@@ -1466,6 +1561,8 @@ match client.get_timeout(Duration::from_secs(2)).await {
 | Microservice Pipeline | `cargo run --example microservice_pipeline` | `StatefulActor` ingestion worker (`forward_receiver`, `send_interval_with`, `spawn_scoped` / `ActorScope`) + 0-hop `ResourceActor` auth cache (`stale_while_error`, `cache_state()`) + `try_cast` / `queue_stats()` + `ChildStatusWatcher` / `snapshot_tree()`. |
 | `RestForOne` Pipeline | `cargo run --example rest_for_one_pipeline` | 3-stage pipeline isolating panics and restarting only downstream stages (supports `-- --interactive`). |
 | Local Telemetry | `cargo run --example telemetry` | `LocalNodeMonitor` (`health()`, `health_checked()`, `status_default()`), crash-loop `Degraded` → `Healthy` recovery, `CacheState`, and Prometheus exposition. |
+| Registry | `cargo run --example registry` | Local `Registry` (`register` / `whereis`), type-safe lookup errors, restart-transparent names, and auto-unregister on terminal stop. |
+| Monitor | `cargo run --example monitor` | `ActorMonitor` (`next_down`), `ctx.monitor` watchdog receiving `DownEvent`s as messages, non-terminal `Restarting` vs. terminal `Stopped`. |
 | Dynamic Child | `cargo run --example dynamic_child` | Spawning sibling child actors dynamically at runtime via `ctx.supervisor()`. |
 | Dynamic Supervisor | `cargo run --example dynamic_supervisor` | Provisioning isolated `OneForAll` child `Supervisor` subtrees dynamically at runtime. |
 | 8-Phase Walkthrough (`otp_actor`) | `cargo run --example otp_actor` | End-to-end showcase with simulated GCP tokens and a DB secret rotator: 0-hop eager pre-warm vs. cold start, actor & child-supervisor crash recovery, crash-loop `max_restarts` protection, and `OneForAll` sibling restarts. |
@@ -1494,7 +1591,7 @@ cargo test test_strategy_rest_for_one -- --nocapture  # single test with logs
 cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-*(Note: `[dev-dependencies]` enables `otp-actor = { path = ".", features = ["chaos_test"] }`, so integration tests, doc-tests, and examples can call chaos hooks out of the box without exposing them in default production builds. Tests relying on backoff decay use Tokio's virtual time via `#[tokio::test(start_paused = true)]` for deterministic execution.)*
+*(Note: `[dev-dependencies]` enables `otp-actor = { path = ".", features = ["chaos_test", "testing"] }`, so integration tests, doc-tests, and examples can call chaos hooks and `otp_actor::testing` helpers out of the box without exposing them in default production builds. Tests relying on backoff decay use Tokio's virtual time via `#[tokio::test(start_paused = true)]` for deterministic execution.)*
 
 > **Quality & Reviews:** Prior to `0.4`, the codebase underwent full concurrency, performance, and API-consistency reviews (see [CHANGELOG.md](CHANGELOG.md) for the full list of fixes) and passes `cargo clippy --all-targets --all-features -- -D warnings` with zero warnings.
 
@@ -1502,8 +1599,9 @@ cargo clippy --all-targets --all-features -- -D warnings
 | --- | --- | --- |
 | [`tests/actor_supervision_test.rs`](tests/actor_supervision_test.rs) | 118 | `ResourceActor` caching, `RefreshDue` 0-hop fast path, proactive jitter, stale-while-error, failure cooldown, generation guards; `StatefulActor` `call`/`ask`/`cast`/`try_cast`, `on_start`/`on_stop`, `handler_timeout`, `ctx.stop`/`ctx.fail`; timers, `forward_receiver`, `ActorScope`; `OneForOne`/`OneForAll`/`RestForOne`, N-level subtrees, `RestartType`, `ShutdownPolicy`, `RestartTracker` aging & overflow safety, `escalate_on_failure`, factory panic isolation; `snapshot`/`snapshot_tree`, `watch_child_status`, `LocalNodeMonitor`, `ActorMetrics`, `format_prometheus_metrics`, `tracing` span propagation. |
 | [`tests/remote_grpc_test.rs`](tests/remote_grpc_test.rs) | 16 | TCP/HTTP2 `call`/`ask`/`cast`/`cast_timeout` (incl. `Duration::ZERO` `try_cast` load-shedding), domain error round-tripping, `AnyActorClient`, `AnyNodeMonitor`, `ActorNodeAdmin` (`Health`/`Status` incl. degraded snapshots), `Tower` middleware layers (`ActorNodeBuilder::layer`), Bearer-token helpers & rotation (`bearer_token`, `bearer_authorizer`, `with_bearer_token`, `with_bearer_token_provider`), `RemoteActorError` `PartialEq`/`Eq`, crash recovery, protocol versioning, `Authorizer`, label sanitization, headroom budgeting, Phase-1 drain rejection, and 2-phase shutdown. |
+| [`tests/registry_monitor_test.rs`](tests/registry_monitor_test.rs) | 6 | `Registry` (`register`/`whereis`/`unregister`, `NameTaken`/`NotFound`/`TypeMismatch`, restart transparency, auto-cleanup), `ActorMonitor` (`Restarting` vs. terminal events, already-dead targets), `ctx.monitor` watchdog, and the `testing` helpers (`DownRecorder`, waiters, timeouts). |
 | Unit tests (`src/**`) | 5 | Core & remote (`--features remote`) unit checks (including `postcard` `BoundedVec` bounds, label sanitization, and Bearer-token extraction / constant-time comparison). |
-| Doc-tests (`src/lib.rs`, `src/actor/mod.rs`) | 4 | Compiled and executed examples for both `ResourceActor` and `StatefulActor`. |
+| Doc-tests (`src/lib.rs`, `src/actor/mod.rs`, `src/actor/registry.rs`, `src/testing.rs`) | 6 | Compiled and executed examples for `ResourceActor`, `StatefulActor`, `Registry`, and the testing utilities. |
 
 ---
 
@@ -1519,11 +1617,14 @@ cargo clippy --all-targets --all-features -- -D warnings
 ├── docs
 │   └── actor_model_guide.md            # deep-dive architectural guide to the Actor Model & OTP
 ├── src
-│   ├── lib.rs                          # crate root: `pub mod actor; pub use actor::*; #[cfg(feature = "remote")] pub mod remote;`
+│   ├── lib.rs                          # crate root: `pub mod actor; pub use actor::*; #[cfg(feature = "remote")] pub mod remote; #[cfg(feature = "testing")] pub mod testing;`
+│   ├── testing.rs                      # `testing` feature: TestSupervisor, status waiters, DownRecorder, virtual-time helpers
 │   ├── actor
 │   │   ├── mod.rs                      # module docs + public re-exports
 │   │   ├── stateful_actor.rs           # StatefulActor trait, CallMessage, ActorContext, ActorScope, QueueStats, StatefulActorBuilder, ActorClient
 │   │   ├── generic_actor.rs            # Worker trait, ResourceActorBuilder, ResourceActorConfig, ResourceActor, ResourceClient, CacheState
+│   │   ├── monitor.rs                  # ActorMonitor, DownEvent, DownReason, Monitorable
+│   │   ├── registry.rs                 # Registry, RegistryError (local register / whereis)
 │   │   ├── model.rs                    # SupervisionStrategy, RestartType, ShutdownPolicy, RestartPolicy, RestartTracker, SupervisorError
 │   │   ├── supervisor.rs               # Unified recursive Supervisor, SupervisorHandle, SupervisorSnapshot, SupervisorTreeSnapshot, ChildStatus, ChildStatusWatcher, ChildSpec
 │   │   └── telemetry.rs                # ActorMetrics, LocalNodeMonitor, NodeHealth, NodeStatus, NodeSummary, StatusOptions, format_prometheus_metrics
@@ -1543,6 +1644,8 @@ cargo clippy --all-targets --all-features -- -D warnings
 │   ├── microservice_pipeline.rs        # StatefulActor ingestion worker + ResourceActor cache + introspection
 │   ├── rest_for_one_pipeline.rs        # 3-stage RestForOne panic recovery (automated & --interactive)
 │   ├── telemetry.rs                    # local telemetry, ActorMetrics, health_checked & Prometheus output
+│   ├── registry.rs                     # local register / whereis walkthrough
+│   ├── monitor.rs                      # ActorMonitor & ctx.monitor watchdog
 │   ├── dynamic_child.rs                # dynamic child spawning via ctx.supervisor()
 │   ├── dynamic_supervisor.rs           # dynamic child Supervisor subtree provisioning
 │   ├── otp_actor.rs                    # full 8-phase demo walkthrough
@@ -1554,6 +1657,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 │       └── monitor.rs                  # remote telemetry & AnyNodeMonitor showcase (`--example remote_monitor`)
 └── tests
     ├── actor_supervision_test.rs       # 118 core integration tests
+    ├── registry_monitor_test.rs        # 6 registry / monitor / testing-utility tests
     └── remote_grpc_test.rs             # 16 gRPC remote tests (`--features remote`)
 ```
 

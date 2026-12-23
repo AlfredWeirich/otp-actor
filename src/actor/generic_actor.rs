@@ -1789,6 +1789,18 @@ impl<T: Clone + Send + Sync + 'static, E: Clone + Send + Sync + 'static> Resourc
         self.supervisor.name()
     }
 
+    /// Creates an [`ActorMonitor`](super::monitor::ActorMonitor) that reports every time an
+    /// instance of this resource actor goes down.
+    #[must_use]
+    pub fn monitor(&self) -> super::monitor::ActorMonitor {
+        let rx = self
+            .slot_rx
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        super::monitor::ActorMonitor::new(Arc::clone(&self.name), rx, self.supervisor.clone())
+    }
+
     /// Returns an approximate point-in-time snapshot of this client's bounded mailbox queue.
     ///
     /// Reads only the locally cached sender without contacting the supervisor or locking across `.await`.

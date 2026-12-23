@@ -27,6 +27,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use tracing::Instrument;
 
 use super::model::{RestartPolicy, RestartType, ShutdownPolicy, SupervisorError, TaskResult};
+use super::monitor::{ActorMonitor, DownEvent, Monitorable};
 use super::supervisor::{
     ChildSpec, QueueProbeFn, ShutdownSignalFn, SlotState, SpawnContext, SupervisorHandle,
     UntypedActorFactory,
@@ -442,6 +443,57 @@ impl<A: StatefulActor> ActorContext<A> {
                     };
 
                     permit.send(ActorEnvelope::Cast { msg: map_msg(item) });
+                }
+            }
+            .instrument(span),
+        )
+        .abort_handle()
+    }
+
+    /// Monitors another actor and delivers its `DOWN` notifications into this actor's mailbox.
+    ///
+    /// Every time an instance of `target` goes down (crash, restart, stop, permanent failure; see
+    /// [`DownEvent`]), `map_msg` converts the event into a message that is cast to this actor.
+    /// The monitor is established synchronously (an already-dead target yields an immediate
+    /// event) and forwarding stops after a terminal event or when this actor instance stops,
+    /// crashes, or panics. Monitoring never affects the target or its supervisor.
+    pub fn monitor<M, F>(&self, target: &M, mut map_msg: F) -> tokio::task::AbortHandle
+    where
+        M: Monitorable,
+        F: FnMut(DownEvent) -> A::Message + Send + 'static,
+    {
+        let mut monitor = target.monitor();
+        let weak_tx = self.weak_sender.clone();
+        let mut cancel_rx = self.cancel_rx.clone();
+        let span = self.actor_span.clone();
+        tokio::spawn(
+            async move {
+                loop {
+                    let event = tokio::select! {
+                        biased;
+                        _ = cancel_rx.wait_for(|&cancelled| cancelled) => break,
+                        maybe_event = monitor.next_down() => match maybe_event {
+                            Some(event) => event,
+                            None => break,
+                        }
+                    };
+
+                    let Some(tx) = weak_tx.upgrade() else {
+                        break;
+                    };
+
+                    let permit = tokio::select! {
+                        biased;
+                        _ = cancel_rx.wait_for(|&cancelled| cancelled) => break,
+                        res = tx.reserve() => match res {
+                            Ok(permit) => permit,
+                            Err(_) => break,
+                        }
+                    };
+
+                    permit.send(ActorEnvelope::Cast {
+                        msg: map_msg(event),
+                    });
                 }
             }
             .instrument(span),
@@ -1294,6 +1346,19 @@ impl<A: StatefulActor> ActorClient<A> {
     #[must_use]
     pub fn supervisor(&self) -> &SupervisorHandle {
         &self.supervisor
+    }
+
+    /// Creates an [`ActorMonitor`] that reports every time an instance of this actor goes down.
+    ///
+    /// See the [`monitor`](super::monitor) module for semantics.
+    #[must_use]
+    pub fn monitor(&self) -> ActorMonitor {
+        let rx = self
+            .slot_rx
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        ActorMonitor::new(Arc::clone(&self.name), rx, self.supervisor.clone())
     }
 
     /// Returns a clone of the currently cached channel sender without holding the lock across `.await`.

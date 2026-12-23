@@ -1,6 +1,6 @@
 [package]
 name = "otp-actor"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 rust-version = "1.88"
 description = "OTP Actor framework for Tokio with supervision tree and resilient resource actor inclusive gRPC remoting inspired by Erlang/OTP"
@@ -19,6 +19,9 @@ default = []
 # Exposes crash-injection helpers (`simulate_crash()`, `trigger_child_crash()`) for resilience testing.
 # Enabled automatically in `[dev-dependencies]` for integration tests and examples.
 chaos_test = []
+# Exposes `otp_actor::testing` (TestSupervisor, status waiters, DownRecorder, virtual-time helpers).
+# Enabled automatically in `[dev-dependencies]`; also pulls in `tokio/test-util` for `advance`.
+testing = ["tokio/test-util"]
 # Enables network-transparent remote actors over HTTP/2 gRPC (`otp_actor::remote`).
 remote = [
     "dep:tonic",
@@ -50,7 +53,7 @@ tower-layer = { version = "0.3", optional = true }
 tonic-prost-build = { version = "0.14", optional = true }
 
 [dev-dependencies]
-otp-actor = { path = ".", features = ["chaos_test"] }
+otp-actor = { path = ".", features = ["chaos_test", "testing"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

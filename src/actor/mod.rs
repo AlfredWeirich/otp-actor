@@ -96,6 +96,8 @@
 
 pub mod generic_actor;
 pub mod model;
+pub mod monitor;
+pub mod registry;
 pub mod stateful_actor;
 pub mod supervisor;
 pub mod telemetry;
@@ -110,6 +112,8 @@ pub use model::{
     DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_SNAPSHOT_TIMEOUT, EXPIRY_BUFFER, RestartPolicy,
     RestartTracker, RestartType, ShutdownPolicy, SupervisionStrategy, SupervisorError, TaskResult,
 };
+pub use monitor::{ActorMonitor, DownEvent, DownReason, Monitorable};
+pub use registry::{Registry, RegistryError};
 pub use stateful_actor::{
     ActorClient, ActorContext, ActorError, ActorScope, CallMessage, QueueStats, StatefulActor,
     StatefulActorBuilder, StatefulActorConfig,

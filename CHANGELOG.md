@@ -10,6 +10,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Local process registry (`src/actor/registry.rs`):** `Registry` (`register`, `whereis`, `unregister`, `contains`, `names`, `len`, `is_empty`) and `RegistryError` (`NameTaken`, `NotFound`, `TypeMismatch`). Entries are type-safe, survive actor restarts (clients self-heal) and are removed automatically when the actor stops cleanly or fails permanently.
+- **Actor monitors (`src/actor/monitor.rs`):** `ActorMonitor` (`next_down`), `DownEvent`, `DownReason` (`Restarting` / `Stopped` / `Failed`), and the `Monitorable` trait, implemented for `ActorClient` and `ResourceClient` (`client.monitor()`). Monitors are passive (built on the existing per-child `watch<SlotState>` channels) and work across supervisors.
+- **`ActorContext::monitor(&target, map_msg)`:** delivers `DOWN` notifications of any monitorable actor as ordinary messages into the calling actor's mailbox; the forwarding task is instance-scoped and cancelled when the actor stops.
+- **`testing` feature / `otp_actor::testing`:** `TestSupervisor`, `wait_for_status` / `wait_running` / `wait_restarted` / `wait_stopped` / `wait_failed`, `DownRecorder`, `settle` / `advance` virtual-time helpers, and `TestingError`. The feature enables `tokio/test-util` and is switched on automatically in `[dev-dependencies]`.
+- **Examples:** [`examples/registry.rs`](examples/registry.rs) and [`examples/monitor.rs`](examples/monitor.rs).
+- **Tests:** [`tests/registry_monitor_test.rs`](tests/registry_monitor_test.rs) (6 tests) plus doc-tests for `Registry` and `testing`.
+
+### Changed
+- [`README.md`](README.md): new "Registry & Monitors" and "Testing Utilities" sections, updated highlights, examples table, test table, and project layout.
+
+### Compatibility
+- Additive only; default features and the wire protocol are unchanged.
+
 ---
 
 ## [0.4.3] - 2026-11-26

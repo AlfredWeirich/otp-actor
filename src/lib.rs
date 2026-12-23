@@ -5,7 +5,7 @@
 //!
 //! ## Architectural Pillars
 //!
-//! `otp-actor` combines four core capabilities:
+//! `otp-actor` combines five core capabilities:
 //!
 //! 1. **Unified Recursive Supervision Tree** ([`Supervisor`] &rarr; child [`Supervisor`]s / leaf actors):
 //!    - Arbitrarily nestable `Supervisor` hierarchy ($N$ levels deep).
@@ -40,6 +40,10 @@
 //!    - Extends [`StatefulActor`] messaging across processes and hosts over HTTP/2 gRPC (`proto/actor_node.proto`) with bounded `postcard` payloads (&le; 4 MiB).
 //!    - Location transparency via `RemoteActorClient` and `AnyActorClient` (`Local` vs. `Remote`) with host-side re-binding via `ActorClient` / `ByteEndpoint`.
 //!    - Coordinated 2-phase graceful shutdown via `ActorNodeHandle::shutdown` (HTTP/2 `GOAWAY` request drainage followed by [`SupervisorHandle::shutdown`]).
+//!
+//! 5. **Registry & Monitors** ([`Registry`], [`ActorMonitor`]):
+//!    - Local, restart-transparent `register` / `whereis` name registry with automatic cleanup.
+//!    - Erlang-style monitors (`client.monitor()`, [`ActorContext::monitor`]) delivering [`DownEvent`]s across supervisors.
 //!
 //! ## Control Plane vs. Data Plane
 //!
@@ -164,9 +168,14 @@
 //!   `SupervisorHandle::simulate_crash`, `ActorClient::simulate_crash`, and
 //!   `ResourceClient::simulate_crash`) for testing supervision recovery and crash-loop policies.
 //!   Enabled automatically in `[dev-dependencies]` for integration tests and examples.
+//! - **`testing`**: Exposes `otp_actor::testing` (`TestSupervisor`, status waiters, `DownRecorder`,
+//!   virtual-time helpers) and enables `tokio/test-util`. Intended for `[dev-dependencies]`.
 
 pub mod actor;
 pub use actor::*;
 
 #[cfg(feature = "remote")]
 pub mod remote;
+
+#[cfg(feature = "testing")]
+pub mod testing;
